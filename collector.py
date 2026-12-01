@@ -29,7 +29,7 @@ import websocket
 
 from core import (
     MONITOR_IDS, REFRESH_SECONDS, HISTORY_START, METRICS, COLS,
-    SEPA_ENABLED, SEPA_WS_URL,
+    SEPA_ENABLED, SEPA_WS_URL, SEPA_SITE_ID,
     connect, init_database, query, utc_str, parse_utc, save_rows,
     write_status,
 )
@@ -180,25 +180,62 @@ def live_loop():
 # HISTORY BACKFILL
 # ============================================================
 
-def fill_gap_since_last_run():
-    """Fetch readings missed while the collector was not running."""
-    now = datetime.now(timezone.utc)
-    started = query("SELECT location_id FROM backfill")
-    for location_id in started["location_id"]:
-        if int(location_id) not in MONITOR_IDS:
-            continue
-        latest = query(
-            "SELECT MAX(ts) AS ts FROM measurements WHERE location_id = ?",
-            [int(location_id)],
-        )["ts"].iloc[0]
-        if not latest:
-            continue
-        cursor = parse_utc(latest)
-        while cursor < now - timedelta(minutes=5):
-            window_end = min(cursor + timedelta(days=BACKFILL_WINDOW_DAYS), now)
-            save_rows(fetch_past(int(location_id), cursor, window_end))
-            cursor = window_end
-            time.sleep(0.3)
+# Holes in the stored data are found by scanning it, not by looking at the
+# newest reading: the live poll stores a fresh reading within seconds of
+# start-up, which used to hide the hole left while the collector was off
+# (only the first monitor checked got filled).
+GAP_MINUTES = 30            # readings this far apart = a hole to fetch
+GAP_SCAN_DAYS = 30          # how far back the start-up scan looks
+GAP_RESCAN_HOURS = 6        # then re-check recent data this often...
+GAP_RESCAN_DAYS = 2         # ...this far back (API outages while running)
+
+
+def find_gaps(location_id, since, until):
+    """(start, end) holes longer than GAP_MINUTES in [since, until)."""
+    stamps = query(
+        "SELECT ts FROM measurements "
+        "WHERE location_id = ? AND ts >= ? AND ts < ? ORDER BY ts",
+        [location_id, utc_str(since), utc_str(until)],
+    )["ts"]
+    times = [since, *(parse_utc(t) for t in stamps), until]
+    limit = timedelta(minutes=GAP_MINUTES)
+    return [(a, b) for a, b in zip(times, times[1:]) if b - a > limit]
+
+
+def fill_gaps(since, until):
+    """Fetch every monitor's holes between since and until."""
+    for location_id in MONITOR_IDS:
+        filled = 0
+        for start, end in find_gaps(location_id, since, until):
+            cursor = start
+            while cursor < end:
+                window_end = min(
+                    cursor + timedelta(days=BACKFILL_WINDOW_DAYS), end)
+                rows = fetch_past(location_id, cursor, window_end)
+                save_rows(rows)
+                filled += len(rows)
+                cursor = window_end
+                time.sleep(0.3)
+        if filled:
+            log.info("Gap check: fetched %d readings for monitor %d "
+                     "(already-stored ones are overwritten, not doubled).",
+                     filled, location_id)
+
+
+def gap_worker(started_at):
+    """At start-up, fill holes from the last GAP_SCAN_DAYS up to the moment
+    the collector started; then keep re-checking recent data."""
+    since = started_at - timedelta(days=GAP_SCAN_DAYS)
+    until = started_at
+    while True:
+        try:
+            fill_gaps(since, until)
+        except Exception as error:
+            log.warning("Gap fill failed: %s", error)
+        time.sleep(GAP_RESCAN_HOURS * 3600)
+        # Stop short of now: the latest readings may not be in the API yet.
+        until = datetime.now(timezone.utc) - timedelta(minutes=GAP_MINUTES)
+        since = until - timedelta(days=GAP_RESCAN_DAYS)
 
 
 def backfill_worker():
@@ -207,11 +244,6 @@ def backfill_worker():
     Monitors take turns, so all of them get their recent history first.
     Progress is saved, so a restart continues where it stopped.
     """
-    try:
-        fill_gap_since_last_run()
-    except Exception as error:
-        log.warning("Gap fill failed: %s", error)
-
     now_text = utc_str(datetime.now(timezone.utc))
     with closing(connect()) as con, con:
         con.executemany(
@@ -282,18 +314,25 @@ def utc_minute(recorded_at):
     return utc_str(ts.replace(second=0, microsecond=0))
 
 
-def save_sepa_message(data):
-    """Store one websocket message. Returns True if a row was written."""
+def save_sepa_message(data, received=None, con=None):
+    """Store one websocket message. Returns True if a row was written.
+
+    received: when it arrived (datetime); now if not given.
+    con: an open connection to write with (the caller commits); a new
+    connection and transaction per message if not given.
+    """
     kind = data.get("type")
     site = data.get("site_id")
     recorded = data.get("recorded_at")
     if kind not in ("reading", "aqi") or site is None or not recorded:
         return False
+    if int(site) != SEPA_SITE_ID:
+        return False                   # other sites (site 2: wind only)
     if data.get("demo_mode"):
         return False                   # SEPA test data, not measurements
 
     minute = utc_minute(recorded)
-    received = utc_str(datetime.now(timezone.utc))
+    received = utc_str(received or datetime.now(timezone.utc))
 
     if kind == "reading":
         pollutant = data.get("pollutant")
@@ -316,8 +355,11 @@ def save_sepa_message(data):
 
     if _sepa_written.get(key) == (minute, value):
         return False
-    with closing(connect()) as con, con:
+    if con is not None:
         con.execute(sql, params)
+    else:
+        with closing(connect()) as new, new:
+            new.execute(sql, params)
     _sepa_written[key] = (minute, value)
     return True
 
@@ -384,8 +426,13 @@ def main():
     if not API_TOKEN:
         raise SystemExit("AIRGRADIENT_API_TOKEN is missing from .env")
     init_database()
+    # Taken before the live poll starts, so the gap scan is not fooled by
+    # the readings it stores.
+    started_at = datetime.now(timezone.utc)
     log.info("Collector started: %d monitors, polling every %ds.",
              len(MONITOR_IDS), REFRESH_SECONDS)
+    threading.Thread(target=gap_worker, args=(started_at,), daemon=True,
+                     name="gaps").start()
     threading.Thread(target=backfill_worker, daemon=True,
                      name="backfill").start()
     if SEPA_ENABLED:

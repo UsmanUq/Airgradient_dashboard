@@ -29,9 +29,16 @@ from core import (
 # 1. CONFIGURATION
 # ============================================================
 
+# The SEPA station is shown as one more monitor under this stand-in
+# location ID (AirGradient IDs are positive). SITES = everything shown.
+SEPA_ID = -1
+SITES = MONITOR_IDS + ([SEPA_ID] if SEPA_ENABLED else [])
+
 # The browser only ever sees these neutral keys (m1, m2, ...), never the
 # real location IDs; the server translates them back.
 PUBLIC_KEY = {m: f"m{i + 1}" for i, m in enumerate(MONITOR_IDS)}
+if SEPA_ENABLED:
+    PUBLIC_KEY[SEPA_ID] = "sepa"
 FROM_PUBLIC_KEY = {k: m for m, k in PUBLIC_KEY.items()}
 
 
@@ -39,7 +46,7 @@ def ids_from_keys(keys):
     """Selected checklist keys -> location IDs, in display order."""
     chosen = {FROM_PUBLIC_KEY[k] for k in (keys or [])
               if k in FROM_PUBLIC_KEY}
-    return [m for m in MONITOR_IDS if m in chosen]
+    return [m for m in SITES if m in chosen]
 
 
 # Times are shown in local time. Pakistan has no daylight saving, so a
@@ -90,8 +97,8 @@ PALETTE = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100",
            "#e87ba4", "#008300", "#6250d6", "#e34948"]
 SYMBOLS = ["circle", "square", "diamond", "triangle-up",
            "triangle-down", "cross", "x", "star"]
-COLOR = {m: PALETTE[i % len(PALETTE)] for i, m in enumerate(MONITOR_IDS)}
-SYMBOL = {m: SYMBOLS[i % len(SYMBOLS)] for i, m in enumerate(MONITOR_IDS)}
+COLOR = {m: PALETTE[i % len(PALETTE)] for i, m in enumerate(SITES)}
+SYMBOL = {m: SYMBOLS[i % len(SYMBOLS)] for i, m in enumerate(SITES)}
 # The SEPA station takes the next colour after the monitors.
 SEPA_COLOR = PALETTE[len(MONITOR_IDS) % len(PALETTE)]
 
@@ -127,19 +134,54 @@ def monitor_names():
     for location_id, name in df.itertuples(index=False):
         if int(location_id) in names and name:
             names[int(location_id)] = name
+    if SEPA_ENABLED:
+        names[SEPA_ID] = SEPA_SITE_NAME
     return names
+
+
+# SEPA pollutant names for the shared chart columns. SEPA has no CO₂,
+# TVOC or NOx index, so those stay empty for the station.
+SEPA_COLUMNS = {"pm25": "PM2.5", "pm10": "PM10", "temp": "TEMP", "rh": "RH"}
+# A UTC minute 'YYYY-MM-DD HH:MM:00' -> the start of its 5-minute slot.
+FIVE_MINUTES = ("strftime('%Y-%m-%d %H:', ts) || printf('%02d', "
+                "CAST(strftime('%M', ts) AS INTEGER) / 5 * 5) || ':00'")
+
+
+def readings_from(start_text, end_text):
+    """FROM clause with every reading in [start, end), and its parameters.
+
+    AirGradient's measurements, plus the SEPA station as 5-minute averages
+    (matching the monitors' 5-minute readings) in the same columns, under
+    location_id SEPA_ID. Times are UTC 'YYYY-MM-DD HH:MM:SS' strings.
+    """
+    if not SEPA_ENABLED:
+        return "measurements", []
+    sepa_cols = ", ".join(
+        f"AVG(CASE WHEN pollutant = '{SEPA_COLUMNS[c]}' THEN value END) "
+        f"AS {c}" if c in SEPA_COLUMNS else f"NULL AS {c}"
+        for c in COLS
+    )
+    wanted = ", ".join(f"'{p}'" for p in SEPA_COLUMNS.values())
+    sql = (f"(SELECT location_id, ts, {', '.join(COLS)} FROM measurements "
+           f"UNION ALL "
+           f"SELECT {SEPA_ID} AS location_id, {FIVE_MINUTES} AS ts, "
+           f"{sepa_cols} FROM sepa_readings "
+           f"WHERE site_id = {SEPA_SITE_ID} AND pollutant IN ({wanted}) "
+           f"AND ts >= ? AND ts < ? GROUP BY 2)")
+    return sql, [start_text, end_text]
 
 
 def coverage():
     """First and last reading (local time) of each monitor."""
+    source, params = readings_from("0", "9")      # all of it
     df = query(f"""
         SELECT location_id,
                datetime(MIN(ts), '{SQL_OFFSET}') AS first,
                datetime(MAX(ts), '{SQL_OFFSET}') AS last,
                COUNT(*) AS readings
-        FROM measurements GROUP BY location_id
-    """)
-    return df[df["location_id"].isin(MONITOR_IDS)]
+        FROM {source} GROUP BY location_id
+    """, params)
+    return df[df["location_id"].isin(SITES)]
 
 
 def backfill_progress():
@@ -173,17 +215,18 @@ def load_series(monitors, start, end, resolution, cols=COLS):
         return pd.DataFrame(columns=["location_id", "t", *cols])
     marks = ",".join("?" * len(monitors))
     where = (f"location_id IN ({marks}) AND ts >= ? AND ts < ?")
-    params = [*monitors, utc_str(start), utc_str(end)]
+    source, params = readings_from(utc_str(start), utc_str(end))
+    params += [*monitors, utc_str(start), utc_str(end)]
 
     if resolution == "raw":
         sql = (f"SELECT location_id, datetime(ts, '{SQL_OFFSET}') AS t, "
-               f"{', '.join(cols)} FROM measurements WHERE {where} "
+               f"{', '.join(cols)} FROM {source} WHERE {where} "
                f"ORDER BY t")
     else:
         bucket = f"strftime('{BUCKETS[resolution]}', ts, '{SQL_OFFSET}')"
         averages = ", ".join(f"AVG({c}) AS {c}" for c in cols)
         sql = (f"SELECT location_id, {bucket} AS t, {averages}, "
-               f"COUNT(*) AS readings FROM measurements WHERE {where} "
+               f"COUNT(*) AS readings FROM {source} WHERE {where} "
                f"GROUP BY location_id, t ORDER BY t")
 
     df = query(sql, params)
@@ -193,14 +236,15 @@ def load_series(monitors, start, end, resolution, cols=COLS):
 
 def load_hour_of_day(monitors, start, end, col):
     marks = ",".join("?" * len(monitors))
+    source, params = readings_from(utc_str(start), utc_str(end))
     df = query(f"""
         SELECT location_id,
                CAST(strftime('%H', ts, '{SQL_OFFSET}') AS INTEGER) AS hour,
                AVG({col}) AS value
-        FROM measurements
+        FROM {source}
         WHERE location_id IN ({marks}) AND ts >= ? AND ts < ?
         GROUP BY location_id, hour ORDER BY hour
-    """, [*monitors, utc_str(start), utc_str(end)])
+    """, [*params, *monitors, utc_str(start), utc_str(end)])
     return df
 
 
@@ -211,11 +255,12 @@ def load_summary(monitors, start, end):
         f"COUNT({c}) AS {c}_n"
         for c in COLS
     )
+    source, params = readings_from(utc_str(start), utc_str(end))
     return query(
-        f"SELECT location_id, {stats} FROM measurements "
+        f"SELECT location_id, {stats} FROM {source} "
         f"WHERE location_id IN ({marks}) AND ts >= ? AND ts < ? "
         f"GROUP BY location_id",
-        [*monitors, utc_str(start), utc_str(end)],
+        [*params, *monitors, utc_str(start), utc_str(end)],
     )
 
 
@@ -689,7 +734,7 @@ def monitor_options(names):
             names[m],
         ], className="check-label"),
         "value": PUBLIC_KEY[m],
-    } for m in MONITOR_IDS]
+    } for m in SITES]
 
 
 def legend_row(monitors, names):
@@ -718,7 +763,9 @@ def serve_layout():
         html.Header([
             html.Div([
                 html.H1("Karachi Outdoor Air Quality Measurements"),
-                html.P(f"{len(MONITOR_IDS)} AirGradient outdoor monitors · "
+                html.P(f"{len(MONITOR_IDS)} AirGradient outdoor monitors"
+                       + (" and the SEPA reference station"
+                          if SEPA_ENABLED else "") + " · "
                        f"times in {TZ_LABEL} (UTC"
                        f"{UTC_OFFSET_HOURS:+.0f})", className="muted"),
             ]),
@@ -733,7 +780,7 @@ def serve_layout():
                 dcc.Checklist(
                     id="monitors",
                     options=monitor_options(names),
-                    value=[PUBLIC_KEY[m] for m in MONITOR_IDS],
+                    value=[PUBLIC_KEY[m] for m in SITES],
                     inline=True,
                     className="checklist",
                 ),
@@ -915,10 +962,9 @@ def update_page(monitors, quick, start_date, end_date, col, res_choice, _):
     info = METRICS[col]
     uirev = f"{col}-{quick}-{start_date}-{end_date}-{resolution}"
 
-    latest = load_latest(monitors)
-    cards = [monitor_card(m, names, latest) for m in monitors]
-    if SEPA_ENABLED:
-        cards.append(sepa_card(*load_sepa_latest()))
+    latest = load_latest([m for m in monitors if m != SEPA_ID])
+    cards = [sepa_card(*load_sepa_latest()) if m == SEPA_ID
+             else monitor_card(m, names, latest) for m in monitors]
 
     series = load_series(monitors, start, end, resolution)
     hourly = series if resolution == "hour" else \

@@ -33,7 +33,9 @@ The project runs as **two separate processes**:
   `REFRESH_SECONDS` it fetches the latest reading of every monitor. On
   start-up it downloads each monitor's history (10 days per request, newest
   first) and fills in anything missed while it was off. Progress is saved,
-  so restarts continue where they stopped. Run exactly one collector per
+  so restarts continue where they stopped. It also scans the last 30 days for
+  holes in the stored data at start-up, and the last 2 days every 6 hours,
+  and fetches whatever AirGradient has for them. Run exactly one collector per
   database.
 - **`app.py`** is the website. It only reads the database, so it can be
   restarted or redeployed without interrupting data collection. The header
@@ -67,6 +69,16 @@ Differences from the AirGradient monitors:
   can differ.
 - The website refreshes every `REFRESH_SECONDS`, so the card is at most
   that old even though SEPA pushes every few seconds.
+- **In the charts** the station is one more monitor ("SEPA station" in the
+  monitor list), shown as 5-minute averages to match the monitors'
+  5-minute readings. It appears in PM2.5, PM10, temperature and humidity;
+  it has no CO₂, TVOC or NOx index. Only site `SEPA_SITE_ID` is used.
+- **Loading older SEPA data.** Messages saved by the old collector script
+  (`raw_messages*.jsonl`) can be loaded once; running it again is harmless:
+
+  ```bash
+  python import_sepa_history.py ../scripts/raw_messages.jsonl ../scripts/raw_messages_collector.jsonl
+  ```
 
 | File | What to edit there |
 |---|---|
@@ -74,6 +86,7 @@ Differences from the AirGradient monitors:
 | `assets/style.css` | colours, spacing, card styling |
 | `core.py` | parameters shown (`METRICS`), SEPA settings, database schema |
 | `collector.py` | how data is fetched from AirGradient and SEPA |
+| `import_sepa_history.py` | one-off: load old SEPA message logs |
 
 ## Setup
 
