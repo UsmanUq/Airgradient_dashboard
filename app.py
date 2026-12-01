@@ -717,7 +717,7 @@ def serve_layout():
     return html.Div([
         html.Header([
             html.Div([
-                html.H1("Outdoor Air Quality"),
+                html.H1("Karachi Outdoor Air Quality Measurements"),
                 html.P(f"{len(MONITOR_IDS)} AirGradient outdoor monitors · "
                        f"times in {TZ_LABEL} (UTC"
                        f"{UTC_OFFSET_HOURS:+.0f})", className="muted"),
