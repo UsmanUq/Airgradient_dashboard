@@ -23,23 +23,30 @@ AirGradient outdoor monitors, and compares them side by side.
 
 ```
 monitors ──► AirGradient cloud (REST API) ──┐
-                                            ├─► collector.py ──► SQLite file ──► app.py (website)
+                                            ├─► collector ──► SQLite file ──► website
 SEPA station ──► aqsindh.com (websocket) ───┘
 ```
 
-The project runs as **two separate processes**:
+**One terminal runs everything:** `python app.py` serves the website and
+starts the collector in background threads of the same process.
 
-- **`collector.py`** is the only part that talks to AirGradient. Every
+- **`collector.py`** is the only code that talks to AirGradient and SEPA.
+  The website starts it; it can also run as its own process (see
+  [Running the collector separately](#running-the-collector-separately)).
+  Every
   `REFRESH_SECONDS` it fetches the latest reading of every monitor. On
   start-up it downloads each monitor's history (10 days per request, newest
   first) and fills in anything missed while it was off. Progress is saved,
   so restarts continue where they stopped. It also scans the last 30 days for
   holes in the stored data at start-up, and the last 2 days every 6 hours,
-  and fetches whatever AirGradient has for them. Run exactly one collector per
-  database.
-- **`app.py`** is the website. It only reads the database, so it can be
-  restarted or redeployed without interrupting data collection. The header
-  shows "collector not running" if the collector has stopped.
+  and fetches whatever AirGradient has for them.
+- **Only one collector per database.** A lock file next to the database
+  (`airgradient.sqlite.collector.lock`) lets just one process collect; any
+  other process that tries (a second gunicorn worker, a stray
+  `python collector.py`) logs that and serves the site only. The operating
+  system frees the lock when that process exits, even after a crash.
+- **`app.py`** is the website. Its pages only read the database. The
+  header shows "collector not running" if collection has stopped.
 - **`core.py`** holds what both share: settings, the parameter list
   (`METRICS`) and the database code.
 
@@ -98,22 +105,32 @@ cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 ```
 
 Edit `.env` and set your own `AIRGRADIENT_API_TOKEN` and `MONITOR_IDS`
-(the location IDs of your monitors). Then start both processes, each in
-its own terminal:
+(the location IDs of your monitors). Then run, in one terminal:
 
 ```bash
-python collector.py     # terminal 1: collects data, keep it running
-python app.py           # terminal 2: the website
+python app.py
 ```
 
-and open http://localhost:8050.
+and open http://localhost:8050. Keep it running: while it is stopped no
+data is collected, and SEPA readings from that time are lost for good.
+
+### Running the collector separately
+
+If you are allowed two processes, the website can be restarted without
+interrupting collection:
+
+```bash
+python collector.py                 # terminal 1: collects
+RUN_COLLECTOR=0 python app.py       # terminal 2: site only
+```
+
+(PowerShell: `$env:RUN_COLLECTOR="0"; python app.py`.)
 
 ## How the API key is protected
 
 - **Server-side only.** The AirGradient token is read from the server's
-  environment (`AIRGRADIENT_API_TOKEN`) by `collector.py` only; the website
-  process does not need it at all. Only Python code on the server calls the
-  AirGradient API. The browser never talks to
+  environment (`AIRGRADIENT_API_TOKEN`) and used only by `collector.py`,
+  on the server. The browser never talks to
   AirGradient: it calls this app's own Dash callback endpoint
   (`/_dash-update-component`), which reads from the local database.
 - **Nothing secret is sent to the browser.** The page, its layout and all
@@ -140,25 +157,28 @@ Railway → *Variables*, Azure App Service → *Configuration*):
 | Variable | Needed by | Secret? |
 |---|---|---|
 | `AIRGRADIENT_API_TOKEN` | collector | **yes** |
+| `RUN_COLLECTOR` (`0` = site only) | website | no |
 | `MONITOR_IDS` | both | yes (keep private) |
 | `DATABASE_PATH`, `REFRESH_SECONDS`, `HISTORY_START` | both | no |
 | `DISPLAY_UTC_OFFSET_HOURS`, `DISPLAY_TZ_LABEL` | website | no |
 | `SEPA_WS_URL` | collector (website: on/off) | no |
 | `SEPA_SITE_ID`, `SEPA_SITE_NAME` | website | no |
 
-Run two services (e.g. two systemd units, or a web service plus a
-background worker on Render / Railway), both pointing at the same
-`DATABASE_PATH`:
+One service runs everything. On Linux:
 
 ```bash
-python collector.py                                              # exactly one
-gunicorn app:server --workers 2 --threads 4 --bind 0.0.0.0:$PORT   # the website
+gunicorn app:server --workers 2 --threads 4 --bind 0.0.0.0:$PORT
 ```
 
-- Run **exactly one collector**. The website no longer collects anything,
-  so it can use several gunicorn workers.
-- Both services must see the same database file, so on a managed host they
-  need a shared disk. Simplest: run both on the same server.
+or on Windows, or anywhere for a quick start, `python app.py` (set
+`PORT`; it listens on 127.0.0.1, so put a reverse proxy in front).
+
+- Several gunicorn workers are fine: the lock file lets only one of them
+  collect. Do not use gunicorn's `--preload`: threads started in the
+  master process do not survive into the workers.
+- If two services are allowed, run `python collector.py` as one and the
+  website with `RUN_COLLECTOR=0` as the other, both pointing at the same
+  `DATABASE_PATH`.
 - Point `DATABASE_PATH` at a **persistent local disk** (for example
   `/var/data/airgradient.sqlite`), never a network share. Many hosts wipe
   the normal file system on every deploy, which would make the collector

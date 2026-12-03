@@ -1,10 +1,15 @@
 """
 AirGradient collector: the only part of the project that talks to the
-AirGradient API and writes to the database.
+AirGradient API and the SEPA websocket, and writes to the database.
 
-Run it as its own long-running process, next to the website:
+Normally the website starts it inside its own process (one terminal:
+`python app.py`). It can also run as a separate process, with the website
+started with RUN_COLLECTOR=0:
 
     python collector.py
+
+A lock file next to the database makes sure only one collector runs per
+database, however many processes try.
 
 It stores the latest reading of every monitor every REFRESH_SECONDS, and
 in the background downloads each monitor's history (10 days per request,
@@ -29,7 +34,7 @@ import websocket
 
 from core import (
     MONITOR_IDS, REFRESH_SECONDS, HISTORY_START, METRICS, COLS,
-    SEPA_ENABLED, SEPA_WS_URL, SEPA_SITE_ID,
+    SEPA_ENABLED, SEPA_WS_URL, SEPA_SITE_ID, DB_PATH,
     connect, init_database, query, utc_str, parse_utc, save_rows,
     write_status,
 )
@@ -422,9 +427,53 @@ def sepa_worker():
 # START
 # ============================================================
 
-def main():
+LOCK_PATH = DB_PATH.with_name(DB_PATH.name + ".collector.lock")
+_lock_file = None           # kept open while this process is the collector
+
+
+def acquire_collector_lock():
+    """True if this process is now the only collector for this database.
+
+    The operating system releases the lock when the process exits, even
+    after a crash, so a stale lock cannot block the next start.
+    """
+    global _lock_file
+    if _lock_file is not None:
+        return True
+    f = open(LOCK_PATH, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    _lock_file = f
+    return True
+
+
+def start_collector(block=False):
+    """Start collecting AirGradient and SEPA data.
+
+    block=False (from the website): everything runs in background threads
+    and this returns at once. block=True (python collector.py): the live
+    poll runs in the calling thread until Ctrl+C.
+    Returns False, and collects nothing, if there is no API token or
+    another process is already collecting for this database.
+    """
     if not API_TOKEN:
-        raise SystemExit("AIRGRADIENT_API_TOKEN is missing from .env")
+        log.error("AIRGRADIENT_API_TOKEN is missing from .env; "
+                  "no data will be collected.")
+        return False
+    if not acquire_collector_lock():
+        log.info("Another process is already collecting for %s; "
+                 "not starting a second collector.", DB_PATH)
+        return False
+
     init_database()
     # Taken before the live poll starts, so the gap scan is not fooled by
     # the readings it stores.
@@ -440,10 +489,24 @@ def main():
                          name="sepa").start()
         threading.Thread(target=sepa_watchdog, daemon=True,
                          name="sepa-watchdog").start()
+
+    if not block:
+        threading.Thread(target=live_loop, daemon=True,
+                         name="live").start()
+        return True
     try:
         live_loop()
     except KeyboardInterrupt:
         log.info("Collector stopped.")
+    return True
+
+
+def main():
+    if not API_TOKEN:
+        raise SystemExit("AIRGRADIENT_API_TOKEN is missing from .env")
+    if not start_collector(block=True):
+        raise SystemExit("Another collector is already running for this "
+                         "database (the website may be running one).")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,11 @@ AirGradient outdoor air-quality dashboard: the website.
 Serves a Dash site where people pick which monitors to view, any date
 range that has data, and compare the monitors in line and bar charts.
 
-The site only reads the SQLite database. The data is collected by
-collector.py, a separate process that must be running alongside it.
+One terminal runs everything: `python app.py` serves the site and starts
+the collector (collector.py: AirGradient API + SEPA websocket) in
+background threads of the same process. The site's own code only reads
+the SQLite database. Set RUN_COLLECTOR=0 to serve the site without
+collecting (when collector.py runs as its own process).
 """
 
 import os
@@ -1140,7 +1143,13 @@ def download(_csv, _xlsx, monitors, quick, start_date, end_date, res_choice):
 # 10. START
 # ============================================================
 
-# Data collection is not started here: run collector.py alongside.
+# Start collecting in this same process (one terminal for everything).
+# At import time, so it also happens under gunicorn; the collector's lock
+# file makes sure only one process collects, however many workers start.
+if os.getenv("RUN_COLLECTOR", "1").strip() != "0":
+    import collector
+    collector.start_collector()
+
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=int(os.getenv("PORT", "8050")),
             debug=False)
