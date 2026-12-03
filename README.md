@@ -27,14 +27,14 @@ monitors ──► AirGradient cloud (REST API) ──┐
 SEPA station ──► aqsindh.com (websocket) ───┘
 ```
 
-**One terminal runs everything:** `python app.py` serves the website and
-starts the collector in background threads of the same process.
+**One file, one terminal:** all the code is in `app.py`, and
+`python app.py` serves the website and runs the collector in background
+threads of the same process.
 
-- **`collector.py`** is the only code that talks to AirGradient and SEPA.
-  The website starts it; it can also run as its own process (see
+- **The collector** (sections 4–8 of `app.py`) is the only code that talks
+  to AirGradient and SEPA. It can also run on its own (see
   [Running the collector separately](#running-the-collector-separately)).
-  Every
-  `REFRESH_SECONDS` it fetches the latest reading of every monitor. On
+  Every `REFRESH_SECONDS` it fetches the latest reading of every monitor. On
   start-up it downloads each monitor's history (10 days per request, newest
   first) and fills in anything missed while it was off. Progress is saved,
   so restarts continue where they stopped. It also scans the last 30 days for
@@ -42,13 +42,13 @@ starts the collector in background threads of the same process.
   and fetches whatever AirGradient has for them.
 - **Only one collector per database.** A lock file next to the database
   (`airgradient.sqlite.collector.lock`) lets just one process collect; any
-  other process that tries (a second gunicorn worker, a stray
-  `python collector.py`) logs that and serves the site only. The operating
+  other process that tries (a second gunicorn worker, a second
+  `python app.py`) logs that and only serves the site. The operating
   system frees the lock when that process exits, even after a crash.
-- **`app.py`** is the website. Its pages only read the database. The
-  header shows "collector not running" if collection has stopped.
-- **`core.py`** holds what both share: settings, the parameter list
-  (`METRICS`) and the database code.
+- **The website** (sections 9–17) only reads the database. The header
+  shows "collector not running" if collection has stopped.
+- **Shared settings, the parameter list (`METRICS`) and the database
+  code** are in sections 1–3.
 
 Readings are stored in a local SQLite database (`data/airgradient.sqlite`,
 table `measurements`, one row per monitor per reading).
@@ -84,16 +84,15 @@ Differences from the AirGradient monitors:
   (`raw_messages*.jsonl`) can be loaded once; running it again is harmless:
 
   ```bash
-  python import_sepa_history.py ../scripts/raw_messages.jsonl ../scripts/raw_messages_collector.jsonl
+  python app.py --import-sepa ../scripts/raw_messages.jsonl ../scripts/raw_messages_collector.jsonl
   ```
 
 | File | What to edit there |
 |---|---|
-| `app.py` | page layout, cards (`reading_card`, `monitor_card`, `sepa_card`), charts, callbacks |
+| `app.py` § 1–3 | settings, parameters shown (`METRICS`), SEPA settings, database schema |
+| `app.py` § 4–8 | how data is fetched from AirGradient and SEPA |
+| `app.py` § 9–17 | page layout, cards (`reading_card`, `monitor_card`, `sepa_card`), charts, callbacks |
 | `assets/style.css` | colours, spacing, card styling |
-| `core.py` | parameters shown (`METRICS`), SEPA settings, database schema |
-| `collector.py` | how data is fetched from AirGradient and SEPA |
-| `import_sepa_history.py` | one-off: load old SEPA message logs |
 
 ## Setup
 
@@ -120,7 +119,7 @@ If you are allowed two processes, the website can be restarted without
 interrupting collection:
 
 ```bash
-python collector.py                 # terminal 1: collects
+python app.py --collector-only      # terminal 1: collects
 RUN_COLLECTOR=0 python app.py       # terminal 2: site only
 ```
 
@@ -129,8 +128,8 @@ RUN_COLLECTOR=0 python app.py       # terminal 2: site only
 ## How the API key is protected
 
 - **Server-side only.** The AirGradient token is read from the server's
-  environment (`AIRGRADIENT_API_TOKEN`) and used only by `collector.py`,
-  on the server. The browser never talks to
+  environment (`AIRGRADIENT_API_TOKEN`) and used only by the collector
+  code, on the server. The browser never talks to
   AirGradient: it calls this app's own Dash callback endpoint
   (`/_dash-update-component`), which reads from the local database.
 - **Nothing secret is sent to the browser.** The page, its layout and all
@@ -176,7 +175,7 @@ or on Windows, or anywhere for a quick start, `python app.py` (set
 - Several gunicorn workers are fine: the lock file lets only one of them
   collect. Do not use gunicorn's `--preload`: threads started in the
   master process do not survive into the workers.
-- If two services are allowed, run `python collector.py` as one and the
+- If two services are allowed, run `python app.py --collector-only` as one and the
   website with `RUN_COLLECTOR=0` as the other, both pointing at the same
   `DATABASE_PATH`.
 - Point `DATABASE_PATH` at a **persistent local disk** (for example

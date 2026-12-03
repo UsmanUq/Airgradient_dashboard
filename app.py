@@ -1,35 +1,719 @@
 """
-AirGradient outdoor air-quality dashboard: the website.
+Karachi outdoor air-quality dashboard: everything in one file.
 
-Serves a Dash site where people pick which monitors to view, any date
-range that has data, and compare the monitors in line and bar charts.
+`python app.py` (one terminal) serves a Dash website where people pick
+which monitors to view, any date range that has data, and compare them in
+line and bar charts; and, in background threads of the same process,
+collects the data into a local SQLite database:
 
-One terminal runs everything: `python app.py` serves the site and starts
-the collector (collector.py: AirGradient API + SEPA websocket) in
-background threads of the same process. The site's own code only reads
-the SQLite database. Set RUN_COLLECTOR=0 to serve the site without
-collecting (when collector.py runs as its own process).
+  - AirGradient outdoor monitors (REST API): the latest readings every
+    REFRESH_SECONDS, holes in the stored data filled from the API, and
+    each monitor's full history downloaded once.
+  - The Sindh EPA (SEPA) reference station (live websocket): readings
+    stored as they arrive. The feed has no history, so readings sent while
+    this is not running are lost.
+
+Other ways to run it:
+
+    python app.py --collector-only            collect, no website
+    RUN_COLLECTOR=0 python app.py             website, no collecting
+    python app.py --import-sepa FILE [...]    load old SEPA message logs
+    gunicorn app:server ...                   production web server
+
+A lock file next to the database lets only one process collect per
+database, however many processes start.
+
+Sections:
+     1-3   shared settings, parameters, database
+     4-8   collector (AirGradient API, live polling, gap fill and backfill,
+           SEPA websocket, starting it)
+     9-17  website (settings, style, queries, charts, page, callbacks)
+    18     start
 """
 
 import os
+import sys
+import json
+import time
+import sqlite3
+import logging
+import threading
+from contextlib import closing
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
+import certifi
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
+import websocket
 from dash import (
     Dash, html, dcc, Input, Output, State, ctx, dash_table, no_update
 )
-
-from core import (
-    MONITOR_IDS, REFRESH_SECONDS, HISTORY_START, METRICS, COLS,
-    SEPA_ENABLED, SEPA_SITE_ID, SEPA_SITE_NAME,
-    init_database, query, utc_str, parse_utc, read_status,
-)
+from dotenv import load_dotenv
 
 
 # ============================================================
-# 1. CONFIGURATION
+# 1. SHARED SETTINGS
+# ============================================================
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+
+# The monitors, in display order. Order fixes each monitor's colour, so a
+# monitor keeps its colour whatever is selected.
+# Set in .env (never in code), e.g. MONITOR_IDS=111111,222222
+MONITOR_IDS = [
+    int(x) for x in os.getenv("MONITOR_IDS", "").split(",") if x.strip()
+]
+if not MONITOR_IDS:
+    raise SystemExit(
+        "MONITOR_IDS is not set. Copy .env.example to .env and fill in "
+        "your AirGradient location IDs."
+    )
+
+REFRESH_SECONDS = int(os.getenv("REFRESH_SECONDS", "60"))
+
+# How far back the history backfill looks.
+HISTORY_START = datetime.fromisoformat(
+    os.getenv("HISTORY_START", "2024-01-01")
+).replace(tzinfo=timezone.utc)
+
+DB_PATH = Path(os.getenv("DATABASE_PATH", "data/airgradient.sqlite"))
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+# Sindh EPA (SEPA) reference station, read from its live websocket.
+# Set SEPA_WS_URL to an empty value to turn the station off.
+SEPA_WS_URL = os.getenv("SEPA_WS_URL",
+                        "wss://api.aqsindh.com/ws/live").strip()
+SEPA_ENABLED = bool(SEPA_WS_URL)
+SEPA_SITE_ID = int(os.getenv("SEPA_SITE_ID", "1"))
+SEPA_SITE_NAME = os.getenv("SEPA_SITE_NAME", "SEPA station")
+
+
+# ============================================================
+# 2. PARAMETERS
+# ============================================================
+
+# Column name -> how it is shown and which API fields feed it. The first
+# field that has a value wins, so AirGradient's corrected values are used
+# when present.
+METRICS = {
+    "pm25": dict(label="PM2.5", unit="µg/m³", dp=1, who=15,
+                 keys=["pm02_corrected", "pm02"]),
+    "pm10": dict(label="PM10", unit="µg/m³", dp=1, who=45,
+                 keys=["pm10_corrected", "pm10"]),
+    "co2": dict(label="CO₂", unit="ppm", dp=0,
+                keys=["rco2_corrected", "rco2"]),
+    "temp": dict(label="Temperature", unit="°C", dp=1,
+                 keys=["atmp_corrected", "atmp"]),
+    "rh": dict(label="Humidity", unit="%", dp=0,
+               keys=["rhum_corrected", "rhum"]),
+    "tvoc": dict(label="TVOC index", unit="index", dp=0,
+                 keys=["tvocIndex"]),
+    "nox": dict(label="NOx index", unit="index", dp=0,
+                keys=["noxIndex"]),
+}
+COLS = list(METRICS)
+
+
+# ============================================================
+# 3. DATABASE
+# ============================================================
+
+def connect():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+def init_database():
+    metric_cols = ", ".join(f"{c} REAL" for c in COLS)
+    with closing(connect()) as con, con:
+        con.executescript(f"""
+            CREATE TABLE IF NOT EXISTS measurements (
+                location_id INTEGER NOT NULL,
+                ts TEXT NOT NULL,            -- UTC, 'YYYY-MM-DD HH:MM:SS'
+                {metric_cols},
+                PRIMARY KEY (location_id, ts)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS monitors (
+                location_id INTEGER PRIMARY KEY,
+                name TEXT,
+                model TEXT,
+                last_seen TEXT
+            );
+
+            -- Progress of the history backfill for each monitor.
+            CREATE TABLE IF NOT EXISTS backfill (
+                location_id INTEGER PRIMARY KEY,
+                oldest_done TEXT NOT NULL,
+                complete INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- One row, written by the collector after every live poll,
+            -- so the website can show whether collection is working.
+            CREATE TABLE IF NOT EXISTS collector_status (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_poll TEXT,              -- UTC, last successful poll
+                last_error TEXT,             -- NULL when the last poll worked
+                heartbeat TEXT NOT NULL      -- UTC, last poll attempt
+            );
+
+            -- SEPA station readings, at most one row per pollutant per
+            -- minute (the last value received in that minute). Long
+            -- format, because the set of pollutants the station sends
+            -- changes (wind every 15 min, O3 sometimes empty).
+            CREATE TABLE IF NOT EXISTS sepa_readings (
+                site_id INTEGER NOT NULL,
+                pollutant TEXT NOT NULL,     -- as sent: PM2.5, NO2, TEMP, ...
+                ts TEXT NOT NULL,            -- UTC minute of recorded_at
+                value REAL,
+                received TEXT NOT NULL,      -- UTC, when it reached us
+                PRIMARY KEY (site_id, pollutant, ts)
+            ) WITHOUT ROWID;
+
+            -- SEPA's own AQI, at most one row per minute.
+            CREATE TABLE IF NOT EXISTS sepa_aqi (
+                site_id INTEGER NOT NULL,
+                ts TEXT NOT NULL,            -- UTC minute of recorded_at
+                aqi REAL,
+                category TEXT,
+                sub_indices TEXT,            -- JSON: pollutant -> sub-index
+                received TEXT NOT NULL,
+                PRIMARY KEY (site_id, ts)
+            ) WITHOUT ROWID;
+        """)
+
+
+def query(sql, params=()):
+    with closing(connect()) as con:
+        return pd.read_sql_query(sql, con, params=list(params))
+
+
+def utc_str(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_utc(text):
+    return datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=timezone.utc
+    )
+
+
+def save_rows(rows):
+    if not rows:
+        return
+    placeholders = ",".join("?" * (2 + len(COLS)))
+    with closing(connect()) as con, con:
+        con.executemany(
+            f"INSERT OR REPLACE INTO measurements "
+            f"(location_id, ts, {', '.join(COLS)}) "
+            f"VALUES ({placeholders})",
+            rows,
+        )
+
+
+def write_status(ok, error=None):
+    """Record the result of a live poll (called by the collector)."""
+    now = utc_str(datetime.now(timezone.utc))
+    with closing(connect()) as con, con:
+        con.execute("""
+            INSERT INTO collector_status (id, last_poll, last_error, heartbeat)
+            VALUES (1, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                last_poll = COALESCE(excluded.last_poll,
+                                     collector_status.last_poll),
+                last_error = excluded.last_error,
+                heartbeat = excluded.heartbeat
+        """, (now if ok else None, error, now))
+
+
+def read_status():
+    """{'last_poll', 'last_error', 'heartbeat'} as UTC datetimes / text,
+    or None if the collector has never run."""
+    df = query("SELECT last_poll, last_error, heartbeat "
+               "FROM collector_status WHERE id = 1")
+    if df.empty:
+        return None
+    row = df.iloc[0]
+    return {
+        "last_poll": parse_utc(row["last_poll"]) if row["last_poll"] else None,
+        "last_error": row["last_error"],
+        "heartbeat": parse_utc(row["heartbeat"]),
+    }
+
+
+
+log = logging.getLogger("collector")
+# AirGradient only accepts the token as a ?token= URL parameter. Requests
+# go server-to-server over HTTPS; keep the HTTP library from ever logging
+# those URLs, even if someone turns on debug logging.
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+API_BASE = os.getenv(
+    "AIRGRADIENT_BASE_URL",
+    "https://api.airgradient.com/public/api/v1",
+).rstrip("/")
+API_TOKEN = os.getenv("AIRGRADIENT_API_TOKEN", "").strip()
+AUTH_MODE = os.getenv("AIRGRADIENT_AUTH_MODE", "query").lower()
+AUTH_HEADER = os.getenv("AIRGRADIENT_AUTH_HEADER", "X-API-Key")
+
+BACKFILL_WINDOW_DAYS = 10   # the API's maximum range per history request
+
+
+# ============================================================
+# 4. AIRGRADIENT API
+# ============================================================
+
+def api_get(path, **params):
+    """GET an API path, retrying on errors. Never puts the token in logs."""
+    headers = {"Accept": "application/json"}
+    if AUTH_MODE == "header":
+        headers[AUTH_HEADER] = API_TOKEN
+    else:
+        params["token"] = API_TOKEN
+
+    problem = "unknown error"
+    for attempt in range(4):
+        try:
+            response = requests.get(
+                f"{API_BASE}{path}", params=params,
+                headers=headers, timeout=60,
+            )
+            if response.status_code == 429:
+                problem = "rate limited (429)"
+                time.sleep(30 * (attempt + 1))
+                continue
+            if response.status_code >= 400:
+                problem = f"HTTP {response.status_code}"
+                if response.status_code < 500:
+                    break           # a client error will not fix itself
+                time.sleep(5 * (attempt + 1))
+                continue
+            return response.json()
+        except requests.RequestException as error:
+            problem = type(error).__name__
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"AirGradient API request failed: {problem}")
+
+
+def api_time(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def first_number(measure, keys):
+    for key in keys:
+        value = measure.get(key)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def to_row(location_id, measure):
+    stamp = measure.get("timestamp")
+    if not stamp:
+        return None
+    try:
+        ts = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (
+        int(location_id),
+        utc_str(ts),
+        *[first_number(measure, METRICS[c]["keys"]) for c in COLS],
+    )
+
+
+def fetch_past(location_id, start, end):
+    data = api_get(
+        f"/locations/{location_id}/measures/past",
+        **{"from": api_time(start), "to": api_time(end)},
+    )
+    if not isinstance(data, list):
+        return []
+    return [r for r in (to_row(location_id, m) for m in data) if r]
+
+
+# ============================================================
+# 5. LIVE READINGS
+# ============================================================
+
+def poll_current():
+    """Store the latest reading of every monitor (one API request)."""
+    data = api_get("/locations/measures/current")
+    rows, monitors = [], []
+    for measure in data if isinstance(data, list) else []:
+        location_id = measure.get("locationId")
+        if location_id not in MONITOR_IDS:
+            continue
+        row = to_row(location_id, measure)
+        if row:
+            rows.append(row)
+        monitors.append((
+            int(location_id),
+            measure.get("locationName") or f"Monitor {location_id}",
+            measure.get("model"),
+            row[1] if row else None,
+        ))
+    save_rows(rows)
+    with closing(connect()) as con, con:
+        con.executemany("""
+            INSERT INTO monitors (location_id, name, model, last_seen)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(location_id) DO UPDATE SET
+                name = excluded.name,
+                model = excluded.model,
+                last_seen = COALESCE(excluded.last_seen, monitors.last_seen)
+        """, monitors)
+
+
+def live_loop():
+    while True:
+        try:
+            poll_current()
+            write_status(ok=True)
+        except Exception as error:     # keep collecting whatever happens
+            log.warning("Live poll failed: %s", error)
+            try:
+                write_status(ok=False, error=str(error))
+            except Exception as db_error:
+                log.warning("Could not record status: %s", db_error)
+        time.sleep(REFRESH_SECONDS)
+
+
+# ============================================================
+# 6. GAP FILL AND HISTORY BACKFILL
+# ============================================================
+
+# Holes in the stored data are found by scanning it, not by looking at the
+# newest reading: the live poll stores a fresh reading within seconds of
+# start-up, which used to hide the hole left while the collector was off
+# (only the first monitor checked got filled).
+GAP_MINUTES = 30            # readings this far apart = a hole to fetch
+GAP_SCAN_DAYS = 30          # how far back the start-up scan looks
+GAP_RESCAN_HOURS = 6        # then re-check recent data this often...
+GAP_RESCAN_DAYS = 2         # ...this far back (API outages while running)
+
+
+def find_gaps(location_id, since, until):
+    """(start, end) holes longer than GAP_MINUTES in [since, until)."""
+    stamps = query(
+        "SELECT ts FROM measurements "
+        "WHERE location_id = ? AND ts >= ? AND ts < ? ORDER BY ts",
+        [location_id, utc_str(since), utc_str(until)],
+    )["ts"]
+    times = [since, *(parse_utc(t) for t in stamps), until]
+    limit = timedelta(minutes=GAP_MINUTES)
+    return [(a, b) for a, b in zip(times, times[1:]) if b - a > limit]
+
+
+def fill_gaps(since, until):
+    """Fetch every monitor's holes between since and until."""
+    for location_id in MONITOR_IDS:
+        filled = 0
+        for start, end in find_gaps(location_id, since, until):
+            cursor = start
+            while cursor < end:
+                window_end = min(
+                    cursor + timedelta(days=BACKFILL_WINDOW_DAYS), end)
+                rows = fetch_past(location_id, cursor, window_end)
+                save_rows(rows)
+                filled += len(rows)
+                cursor = window_end
+                time.sleep(0.3)
+        if filled:
+            log.info("Gap check: fetched %d readings for monitor %d "
+                     "(already-stored ones are overwritten, not doubled).",
+                     filled, location_id)
+
+
+def gap_worker(started_at):
+    """At start-up, fill holes from the last GAP_SCAN_DAYS up to the moment
+    the collector started; then keep re-checking recent data."""
+    since = started_at - timedelta(days=GAP_SCAN_DAYS)
+    until = started_at
+    while True:
+        try:
+            fill_gaps(since, until)
+        except Exception as error:
+            log.warning("Gap fill failed: %s", error)
+        time.sleep(GAP_RESCAN_HOURS * 3600)
+        # Stop short of now: the latest readings may not be in the API yet.
+        until = datetime.now(timezone.utc) - timedelta(minutes=GAP_MINUTES)
+        since = until - timedelta(days=GAP_RESCAN_DAYS)
+
+
+def backfill_worker():
+    """Walk back through each monitor's history, 10 days per request.
+
+    Monitors take turns, so all of them get their recent history first.
+    Progress is saved, so a restart continues where it stopped.
+    """
+    now_text = utc_str(datetime.now(timezone.utc))
+    with closing(connect()) as con, con:
+        con.executemany(
+            "INSERT OR IGNORE INTO backfill (location_id, oldest_done) "
+            "VALUES (?, ?)",
+            [(m, now_text) for m in MONITOR_IDS],
+        )
+
+    while True:
+        pending = query(
+            f"SELECT location_id, oldest_done FROM backfill "
+            f"WHERE complete = 0 AND location_id IN "
+            f"({','.join('?' * len(MONITOR_IDS))})",
+            MONITOR_IDS,
+        )
+        if pending.empty:
+            log.info("History backfill complete.")
+            return
+
+        for location_id, oldest in pending.itertuples(index=False):
+            end = parse_utc(oldest)
+            start = max(end - timedelta(days=BACKFILL_WINDOW_DAYS),
+                        HISTORY_START)
+            try:
+                save_rows(fetch_past(int(location_id), start, end))
+            except Exception as error:
+                log.warning("Backfill %s failed: %s", location_id, error)
+                time.sleep(60)
+                continue
+            with closing(connect()) as con, con:
+                con.execute(
+                    "UPDATE backfill SET oldest_done = ?, complete = ? "
+                    "WHERE location_id = ?",
+                    (utc_str(start), int(start <= HISTORY_START),
+                     int(location_id)),
+                )
+            time.sleep(0.3)
+
+
+# ============================================================
+# 7. SEPA STATION (live websocket)
+# ============================================================
+
+# The station pushes a reading every ~30 s per pollutant and an AQI update
+# about every second. Only the last value per minute is kept, and a
+# message is not written again if it changes nothing.
+SEPA_PING_SECONDS = 30      # websocket ping; a dead link drops in ~40 s
+SEPA_PING_TIMEOUT = 10
+SEPA_IDLE_SECONDS = 300     # connected but silent this long: reconnect
+SEPA_MAX_DELAY = 300        # longest wait between reconnect attempts
+
+_sepa_written = {}          # (table, site, pollutant) -> (minute, value)
+_sepa_link = {"ws": None, "last_message": 0.0}
+
+
+def to_float(value):
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def utc_minute(recorded_at):
+    """'2026-12-01T06:37:06.67+00:00' -> '2026-12-01 06:37:00' (UTC)."""
+    ts = datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return utc_str(ts.replace(second=0, microsecond=0))
+
+
+def save_sepa_message(data, received=None, con=None):
+    """Store one websocket message. Returns True if a row was written.
+
+    received: when it arrived (datetime); now if not given.
+    con: an open connection to write with (the caller commits); a new
+    connection and transaction per message if not given.
+    """
+    kind = data.get("type")
+    site = data.get("site_id")
+    recorded = data.get("recorded_at")
+    if kind not in ("reading", "aqi") or site is None or not recorded:
+        return False
+    if int(site) != SEPA_SITE_ID:
+        return False                   # other sites (site 2: wind only)
+    if data.get("demo_mode"):
+        return False                   # SEPA test data, not measurements
+
+    minute = utc_minute(recorded)
+    received = utc_str(received or datetime.now(timezone.utc))
+
+    if kind == "reading":
+        pollutant = data.get("pollutant")
+        if not pollutant:
+            return False
+        value = to_float(data.get("conc_ppb"))   # see README for units
+        key = ("reading", int(site), pollutant)
+        sql = ("INSERT OR REPLACE INTO sepa_readings "
+               "(site_id, pollutant, ts, value, received) "
+               "VALUES (?, ?, ?, ?, ?)")
+        params = (int(site), pollutant, minute, value, received)
+    else:
+        value = to_float(data.get("aqi_value"))
+        key = ("aqi", int(site), None)
+        sql = ("INSERT OR REPLACE INTO sepa_aqi "
+               "(site_id, ts, aqi, category, sub_indices, received) "
+               "VALUES (?, ?, ?, ?, ?, ?)")
+        params = (int(site), minute, value, data.get("category"),
+                  json.dumps(data.get("sub_indices") or {}), received)
+
+    if _sepa_written.get(key) == (minute, value):
+        return False
+    if con is not None:
+        con.execute(sql, params)
+    else:
+        with closing(connect()) as new, new:
+            new.execute(sql, params)
+    _sepa_written[key] = (minute, value)
+    return True
+
+
+def sepa_on_message(ws, message):
+    _sepa_link["last_message"] = time.time()
+    try:
+        save_sepa_message(json.loads(message))
+    except Exception as error:     # one bad message must not stop the feed
+        log.warning("SEPA message skipped: %s", error)
+
+
+def sepa_watchdog():
+    """Force a reconnect if the link is open but nothing arrives."""
+    while True:
+        time.sleep(30)
+        ws = _sepa_link["ws"]
+        silent = time.time() - _sepa_link["last_message"]
+        if ws is not None and silent > SEPA_IDLE_SECONDS:
+            log.warning("SEPA feed silent for %ds; reconnecting.", silent)
+            _sepa_link["last_message"] = time.time()
+            ws.close()
+
+
+def sepa_worker():
+    """Stay connected to the SEPA websocket, reconnecting with backoff."""
+    delay = 5
+    while True:
+        started = time.time()
+        _sepa_link["last_message"] = started
+        ws = websocket.WebSocketApp(
+            SEPA_WS_URL,
+            on_open=lambda ws: log.info("SEPA feed connected."),
+            on_message=sepa_on_message,
+            on_error=lambda ws, error: log.warning(
+                "SEPA feed error: %s", type(error).__name__),
+        )
+        _sepa_link["ws"] = ws
+        try:
+            # certifi's CA list: this machine's built-in one is out of date
+            # and rejects SEPA's (valid) certificate.
+            ws.run_forever(
+                sslopt={"ca_certs": certifi.where()},
+                ping_interval=SEPA_PING_SECONDS,
+                ping_timeout=SEPA_PING_TIMEOUT,
+            )
+        except Exception as error:
+            log.warning("SEPA feed failed: %s", type(error).__name__)
+        _sepa_link["ws"] = None
+
+        # A connection that worked for a while: retry soon. Repeated quick
+        # failures: back off so we do not hammer SEPA's server.
+        delay = 5 if time.time() - started > 60 else \
+            min(delay * 2, SEPA_MAX_DELAY)
+        log.info("SEPA feed disconnected; reconnecting in %ds.", delay)
+        time.sleep(delay)
+
+
+# ============================================================
+# 8. STARTING THE COLLECTOR
+# ============================================================
+
+LOCK_PATH = DB_PATH.with_name(DB_PATH.name + ".collector.lock")
+_lock_file = None           # kept open while this process is the collector
+
+
+def acquire_collector_lock():
+    """True if this process is now the only collector for this database.
+
+    The operating system releases the lock when the process exits, even
+    after a crash, so a stale lock cannot block the next start.
+    """
+    global _lock_file
+    if _lock_file is not None:
+        return True
+    f = open(LOCK_PATH, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    _lock_file = f
+    return True
+
+
+def start_collector(block=False):
+    """Start collecting AirGradient and SEPA data.
+
+    block=False (from the website): everything runs in background threads
+    and this returns at once. block=True (--collector-only): the live
+    poll runs in the calling thread until Ctrl+C.
+    Returns False, and collects nothing, if there is no API token or
+    another process is already collecting for this database.
+    """
+    if not API_TOKEN:
+        log.error("AIRGRADIENT_API_TOKEN is missing from .env; "
+                  "no data will be collected.")
+        return False
+    if not acquire_collector_lock():
+        log.info("Another process is already collecting for %s; "
+                 "not starting a second collector.", DB_PATH)
+        return False
+
+    init_database()
+    # Taken before the live poll starts, so the gap scan is not fooled by
+    # the readings it stores.
+    started_at = datetime.now(timezone.utc)
+    log.info("Collector started: %d monitors, polling every %ds.",
+             len(MONITOR_IDS), REFRESH_SECONDS)
+    threading.Thread(target=gap_worker, args=(started_at,), daemon=True,
+                     name="gaps").start()
+    threading.Thread(target=backfill_worker, daemon=True,
+                     name="backfill").start()
+    if SEPA_ENABLED:
+        threading.Thread(target=sepa_worker, daemon=True,
+                         name="sepa").start()
+        threading.Thread(target=sepa_watchdog, daemon=True,
+                         name="sepa-watchdog").start()
+
+    if not block:
+        threading.Thread(target=live_loop, daemon=True,
+                         name="live").start()
+        return True
+    try:
+        live_loop()
+    except KeyboardInterrupt:
+        log.info("Collector stopped.")
+    return True
+
+
+# ============================================================
+# 9. WEBSITE SETTINGS
 # ============================================================
 
 # The SEPA station is shown as one more monitor under this stand-in
@@ -67,10 +751,10 @@ COLLECTOR_STALE = timedelta(seconds=max(5 * REFRESH_SECONDS, 600))
 
 
 # ============================================================
-# 2. PARAMETERS
+# 10. AIR-QUALITY CATEGORIES
 # ============================================================
 
-# The parameters themselves (METRICS) are defined in core.py, because the
+# The parameters themselves (METRICS) are in section 2, because the
 # collector needs them too.
 
 # US EPA PM2.5 categories (2024 breakpoints, µg/m³).
@@ -85,7 +769,7 @@ AQI_BANDS = [
 
 
 # ============================================================
-# 3. VISUAL STYLE
+# 11. VISUAL STYLE
 # ============================================================
 
 FONT = "Inter, 'Segoe UI', system-ui, -apple-system, sans-serif"
@@ -128,7 +812,7 @@ DIVERGING = [[0, "#eb6834"], [0.5, "#e8e7e3"], [1, "#2a78d6"]]
 
 
 # ============================================================
-# 4. READING DATA FOR THE SITE
+# 12. READING DATA FOR THE SITE
 # ============================================================
 
 def monitor_names():
@@ -298,7 +982,7 @@ def load_latest(monitors):
 
 
 # ============================================================
-# 5. TIME RANGE AND RESOLUTION
+# 13. TIME RANGE AND RESOLUTION
 # ============================================================
 
 QUICK_RANGES = {
@@ -376,7 +1060,7 @@ def with_gaps(part, threshold):
 
 
 # ============================================================
-# 6. CHARTS
+# 14. CHARTS
 # ============================================================
 
 def style(fig, height=360, ytitle=None, legend=True, hover="x unified"):
@@ -562,7 +1246,7 @@ def fig_correlation(df, col, monitors, names):
 
 
 # ============================================================
-# 7. PAGE PIECES
+# 15. PAGE PIECES
 # ============================================================
 
 def aqi_band(pm25):
@@ -750,7 +1434,7 @@ def legend_row(monitors, names):
 
 
 # ============================================================
-# 8. LAYOUT
+# 16. LAYOUT
 # ============================================================
 
 init_database()
@@ -869,7 +1553,7 @@ app.layout = serve_layout
 
 
 # ============================================================
-# 9. CALLBACKS
+# 17. CALLBACKS
 # ============================================================
 
 @app.callback(
@@ -1139,17 +1823,68 @@ def download(_csv, _xlsx, monitors, quick, start_date, end_date, res_choice):
     return dcc.send_bytes(write, f"{stem}.xlsx")
 
 
+
+
+def import_sepa_history(paths):
+    """Load SEPA websocket messages saved by the old collector script
+    (raw_messages*.jsonl, one {"received_at": ..., "data": {...}} per line).
+
+    Safe to run more than once: rows are keyed by site, pollutant and
+    minute. Stored the same way the collector stores them (site
+    SEPA_SITE_ID only, demo messages skipped, last value per minute kept).
+    """
+    init_database()
+    for path in paths:
+        written = skipped = bad = 0
+        # One transaction for the whole file: committing every row is slow.
+        with open(path, encoding="utf-8") as f,                 closing(connect()) as con, con:
+            for line in f:
+                try:
+                    message = json.loads(line)
+                    received = datetime.fromisoformat(message["received_at"])
+                    if save_sepa_message(message["data"], received, con):
+                        written += 1
+                    else:
+                        skipped += 1
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    bad += 1
+        print(f"{path}: {written:,} rows written, {skipped:,} skipped "
+              f"(other site, demo, or no change), {bad:,} unreadable lines")
+
+
 # ============================================================
-# 10. START
+# 18. START
 # ============================================================
 
-# Start collecting in this same process (one terminal for everything).
-# At import time, so it also happens under gunicorn; the collector's lock
-# file makes sure only one process collects, however many workers start.
-if os.getenv("RUN_COLLECTOR", "1").strip() != "0":
-    import collector
-    collector.start_collector()
+RUN_COLLECTOR = os.getenv("RUN_COLLECTOR", "1").strip() != "0"
+
+
+def main(args):
+    if args[:1] == ["--import-sepa"]:
+        if len(args) < 2:
+            raise SystemExit("usage: python app.py --import-sepa FILE [...]")
+        import_sepa_history(args[1:])
+    elif args[:1] == ["--collector-only"]:
+        if not API_TOKEN:
+            raise SystemExit("AIRGRADIENT_API_TOKEN is missing from .env")
+        if not start_collector(block=True):
+            raise SystemExit("Another collector is already running for "
+                             "this database.")
+    elif args:
+        raise SystemExit(__doc__)
+    else:
+        # The website, with the collector in background threads of this
+        # same process (one terminal for everything).
+        if RUN_COLLECTOR:
+            start_collector()
+        app.run(host="127.0.0.1", port=int(os.getenv("PORT", "8050")),
+                debug=False)
+
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=int(os.getenv("PORT", "8050")),
-            debug=False)
+    main(sys.argv[1:])
+elif RUN_COLLECTOR:
+    # Imported by a web server such as gunicorn (app:server): collect in
+    # this process too. The lock file lets only one process collect,
+    # however many workers start.
+    start_collector()
